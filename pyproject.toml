@@ -1,0 +1,10 @@
+[project]
+name = "askmydocs"
+version = "0.1.0"
+description = "Chat with your documents: a FastAPI + RAG backend"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.165.1",
+    "pydantic-settings>=2.16.4",
+    "uvicorn[standard]>=0.55.0",
+]

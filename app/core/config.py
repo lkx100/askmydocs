@@ -8,6 +8,7 @@ Priority, highest first:
 
 from typing import Literal
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,10 +21,22 @@ class Settings(BaseSettings):
     # ENVIRONMENT=production fails validation instead of being silently accepted.
     environment: Literal["dev", "prod"] = "dev"
 
-    # Later layers add their settings here, e.g. Layer 1:
-    #   database_url: str        (no default -> required)
+    # No default -> required. A missing DATABASE_URL crashes the app at startup
+    # (fail fast) instead of failing on the first request.
+    database_url: str
+
+    @field_validator("database_url")
+    @classmethod
+    def use_psycopg3_driver(cls, url: str) -> str:
+        """Neon gives "postgresql://...". For that scheme SQLAlchemy picks the old
+        psycopg2 driver, which we don't install. "postgresql+psycopg://" tells it
+        to use psycopg 3, so the URL in .env stays the standard one Neon shows."""
+        for prefix in ("postgres://", "postgresql://"):
+            if url.startswith(prefix):
+                return "postgresql+psycopg://" + url.removeprefix(prefix)
+        return url
 
 
 # Module level: runs ONCE, at import time (= server startup).
-# If any value is invalid, the app crashes here and never starts (fail fast).
+# If any value is invalid or missing, the app crashes here and never starts (fail fast).
 settings = Settings()

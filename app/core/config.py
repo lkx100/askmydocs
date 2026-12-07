@@ -8,7 +8,7 @@ Priority, highest first:
 
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +24,14 @@ class Settings(BaseSettings):
     # No default -> required. A missing DATABASE_URL crashes the app at startup
     # (fail fast) instead of failing on the first request.
     database_url: str
+
+    # Signs every JWT (HMAC-SHA256). Required, and at least 32 characters: a short
+    # secret can be brute-forced from any single token. Generate one with:
+    #   python -c "import secrets; print(secrets.token_urlsafe(48))"
+    # Changing it logs everyone out (every existing signature stops matching).
+    jwt_secret: str = Field(min_length=32)
+    # How long a login lasts. No refresh tokens (yet): after this, log in again.
+    access_token_expire_minutes: int = 30
 
     @field_validator("database_url")
     @classmethod

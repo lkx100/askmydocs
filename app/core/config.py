@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     # How long a login lasts. No refresh tokens (yet): after this, log in again.
     access_token_expire_minutes: int = 30
 
+    # Largest upload we accept (bigger -> 413). The bytes are stored in Postgres, and
+    # Neon's free plan has 1 GB per project, so keep this modest.
+    max_upload_mb: int = 10
+
     @field_validator("database_url")
     @classmethod
     def use_psycopg3_driver(cls, url: str) -> str:

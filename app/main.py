@@ -5,7 +5,7 @@
 
 from fastapi import FastAPI
 
-from app.api.routes import auth, health, users
+from app.api.routes import auth, documents, health, users
 from app.core.config import settings
 
 app = FastAPI(title=settings.app_name, version="0.1.0")
@@ -18,3 +18,4 @@ app.include_router(health.router)
 API_V1 = "/api/v1"
 app.include_router(auth.router, prefix=API_V1)   # /api/v1/auth/signup, /api/v1/auth/login
 app.include_router(users.router, prefix=API_V1)  # /api/v1/users/me
+app.include_router(documents.router, prefix=API_V1)  # /api/v1/documents, /api/v1/documents/{doc_id}

@@ -1,19 +1,20 @@
-"""/api/v1/documents: upload, list, get, delete. Every route needs a logged-in user.
+"""/api/v1/documents: upload, list, get, delete, reprocess. Every route needs a logged-in user.
 
-    import time (once):  the router, its 4 routes, and the check that python-multipart is
+    import time (once):  the router, its 5 routes, and the check that python-multipart is
                          installed (needed to read UploadFile; the @router.post line fails without it)
     call time (per request): body parsed -> get_current_user -> params validated -> our code
 """
 
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, UploadFile, status
 
 from app.api.deps import CurrentUser, DbSession
 from app.core.config import settings
 from app.models.document import Document
 from app.schemas.document import DocumentOut, DocumentPage
 from app.services import documents as doc_service
+from app.services import ingest
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -25,18 +26,20 @@ def _not_found() -> HTTPException:
 
 
 @router.post("", response_model=DocumentOut, status_code=status.HTTP_202_ACCEPTED)
-def upload_document(file: UploadFile, user: CurrentUser, db: DbSession) -> Document:
+def upload_document(
+    file: UploadFile, user: CurrentUser, db: DbSession, background_tasks: BackgroundTasks
+) -> Document:
     """Upload a PDF (multipart/form-data, field name "file").
 
-    202, not 201: the row exists now, but the document isn't usable until it's processed
-    (Layer 4). The client polls GET /documents/{id} and watches `status`.
+    202, not 201: the row exists now, but the document isn't usable until it's processed.
+    The client polls GET /documents/{id} and watches `status` (-> ready, or failed + error).
     """
     # Read at most one byte over the limit: enough to know it's too big, without loading
     # all of a 500 MB upload into memory. (FastAPI has already received the whole body into
     # a temp file by now; real protection against huge bodies belongs in a proxy in front.)
     data = file.file.read(MAX_BYTES + 1)
     try:
-        return doc_service.create_document(db, user.id, file.filename, data, MAX_BYTES)
+        doc = doc_service.create_document(db, user.id, file.filename, data, MAX_BYTES)
     except doc_service.FileTooLarge:
         raise HTTPException(
             status.HTTP_413_CONTENT_TOO_LARGE, f"File too large (max {settings.max_upload_mb} MB)"
@@ -45,6 +48,10 @@ def upload_document(file: UploadFile, user: CurrentUser, db: DbSession) -> Docum
         raise HTTPException(
             status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Only PDF files are supported"
         ) from None
+    # Runs AFTER the 202 has been sent, in this same process (a worker thread). Only the
+    # id is passed: the task reads the bytes from document_files with its own session.
+    background_tasks.add_task(ingest.ingest_document, doc.id)
+    return doc
 
 
 @router.get("", response_model=DocumentPage)
@@ -78,3 +85,20 @@ def delete_document(doc_id: int, user: CurrentUser, db: DbSession) -> None:
     if doc is None:
         raise _not_found()
     doc_service.delete_document(db, doc)
+
+
+@router.post("/{doc_id}/reprocess", response_model=DocumentOut, status_code=status.HTTP_202_ACCEPTED)
+def reprocess_document(
+    doc_id: int, user: CurrentUser, db: DbSession, background_tasks: BackgroundTasks
+) -> Document:
+    """Run ingestion again for a document that failed, or that has been stuck in
+    'processing' long enough that its task must have died (a restart mid-task).
+    409 if it's ready, or still legitimately processing."""
+    doc = doc_service.get_owned_document(db, user.id, doc_id)
+    if doc is None:
+        raise _not_found()
+    if not ingest.claim_for_reprocessing(db, doc):
+        detail = "Document is already processed" if doc.status == "ready" else "Document is still being processed"
+        raise HTTPException(status.HTTP_409_CONFLICT, detail)
+    background_tasks.add_task(ingest.ingest_document, doc.id)
+    return doc

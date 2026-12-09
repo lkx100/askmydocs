@@ -16,6 +16,7 @@ class DocumentOut(BaseModel):
     id: int
     filename: str
     status: Literal["processing", "ready", "failed"]
+    error: str | None  # why it failed (status 'failed'), else null
     created_at: datetime
 
 

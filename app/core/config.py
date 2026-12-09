@@ -8,7 +8,7 @@ Priority, highest first:
 
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -36,6 +36,23 @@ class Settings(BaseSettings):
     # Largest upload we accept (bigger -> 413). The bytes are stored in Postgres, and
     # Neon's free plan has 1 GB per project, so keep this modest.
     max_upload_mb: int = 10
+
+    # Who turns text into embeddings. "fake" needs no key and no network (local dev,
+    # tests): its vectors only match on shared words, so search quality is poor.
+    llm_provider: Literal["gemini", "fake"] = "gemini"
+    # Required when llm_provider is "gemini" (checked below). Never commit it: .env or
+    # the Render dashboard only.
+    gemini_api_key: str | None = None
+    # Changing the model makes every stored vector meaningless (each model has its own
+    # coordinate system): all documents would have to be re-embedded.
+    embedding_model: str = "gemini-embedding-001"
+
+    @model_validator(mode="after")
+    def gemini_needs_a_key(self) -> "Settings":
+        # Fail fast at startup, not on the first upload minutes later.
+        if self.llm_provider == "gemini" and not self.gemini_api_key:
+            raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER=gemini")
+        return self
 
     @field_validator("database_url")
     @classmethod

@@ -16,7 +16,11 @@ from app.core.security import decode_access_token
 from app.db.session import get_db
 from app.models.user import User
 
-DbSession = Annotated[Session, Depends(get_db)]
+# scope="function": the session closes as soon as the endpoint returns, before the
+# response is sent. The default ("request") closes it after the response AND after any
+# background tasks, so an upload's session (and the pooled connection its open
+# transaction holds) would sit idle for the minutes ingestion takes.
+DbSession = Annotated[Session, Depends(get_db, scope="function")]
 
 # Created once. Per request it reads "Authorization: Bearer <token>" and returns the
 # token; no header (or not Bearer) -> 401 "Not authenticated". tokenUrl only tells

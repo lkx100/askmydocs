@@ -46,6 +46,12 @@ class Settings(BaseSettings):
     # Changing the model makes every stored vector meaningless (each model has its own
     # coordinate system): all documents would have to be re-embedded.
     embedding_model: str = "gemini-embedding-001"
+    # Who writes chat answers. Checked with real calls on 2026-12-10: the full "flash"
+    # models were answering 503 "high demand" on the free tier, the "flash-lite" ones
+    # answered in about 1-10 s. The fallback is tried when the first is busy or refuses.
+    # Changing these needs no re-embedding (answers aren't stored as vectors).
+    chat_model: str = "gemini-3.5-flash-lite"
+    chat_fallback_model: str | None = "gemini-2.5-flash-lite"
 
     @model_validator(mode="after")
     def gemini_needs_a_key(self) -> "Settings":

@@ -8,11 +8,12 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.chat import Chat
+    from app.models.message_source import MessageSource
 
 
 class Message(Base):
-    """One turn in a chat. Which chunks an answer used (its sources) is stored in
-    Layer 5, in a message_sources join table (many-to-many: message <-> chunk)."""
+    """One turn in a chat. Which chunks an answer used (its sources) are rows of the
+    message_sources join table (many-to-many: message <-> chunk)."""
 
     __tablename__ = "messages"
     __table_args__ = (
@@ -31,6 +32,13 @@ class Message(Base):
     )
 
     chat: Mapped["Chat"] = relationship(back_populates="messages")
+    # Empty for user messages. Saved together with the message (cascade "all").
+    sources: Mapped[list["MessageSource"]] = relationship(
+        back_populates="message",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="MessageSource.rank",
+    )
 
     def __repr__(self) -> str:
         return f"Message(id={self.id!r}, chat_id={self.chat_id!r}, role={self.role!r})"

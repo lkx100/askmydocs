@@ -37,5 +37,9 @@ def get_provider() -> LLMProvider:
     if settings.chat_fallback_model:
         chat_models.append(settings.chat_fallback_model)
     return GeminiProvider(
-        api_key=settings.gemini_api_key, embedding_model=settings.embedding_model, chat_models=chat_models
+        api_key=settings.gemini_api_key,
+        embedding_model=settings.embedding_model,
+        chat_models=chat_models,
+        chat_rpm=settings.gemini_chat_rpm,
+        embed_texts_per_minute=settings.gemini_embed_texts_per_minute,
     )

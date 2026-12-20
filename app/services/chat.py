@@ -24,6 +24,7 @@ no 'ready' documents -> NO_DOCS_REPLY; nothing close enough -> NOT_FOUND_REPLY.
 
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import exists, func, select, text
 from sqlalchemy.orm import Session, selectinload
@@ -106,6 +107,31 @@ def list_chats(db: Session, user_id: int, limit: int, offset: int) -> tuple[list
 def get_owned_chat(db: Session, user_id: int, chat_id: int) -> Chat | None:
     """The chat if it exists AND belongs to this user, else None (-> 404 either way)."""
     return db.scalar(select(Chat).where(Chat.id == chat_id, Chat.user_id == user_id))
+
+
+def start_of_today_utc() -> datetime:
+    return datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def seconds_until_tomorrow_utc() -> float:
+    return (start_of_today_utc() + timedelta(days=1) - datetime.now(UTC)).total_seconds()
+
+
+def questions_today(db: Session, user_id: int) -> int:
+    """Questions this user has asked since 00:00 UTC, counted from the saved messages.
+
+    Counting rows we already store needs no new table, survives restarts and is the same
+    for every worker. A question that failed (503/502: nothing saved) isn't counted.
+    Known gaps: two requests at the same moment can both read 199 and both pass (the
+    per-minute limit keeps that overshoot small). And if deleting a chat is ever added,
+    its messages go with it (CASCADE), giving those questions back: a separate usage
+    counter table would be needed then."""
+    return db.scalar(
+        select(func.count())
+        .select_from(Message)
+        .join(Chat, Chat.id == Message.chat_id)
+        .where(Chat.user_id == user_id, Message.role == "user", Message.created_at >= start_of_today_utc())
+    )
 
 
 def list_messages(db: Session, chat_id: int, limit: int) -> list[MessageOut]:

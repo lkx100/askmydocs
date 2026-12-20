@@ -11,6 +11,13 @@ The SDK retries nothing by default (no `retry_options` -> one attempt), so every
 Two retry budgets, because two kinds of caller:
   - ingestion (background task): nobody is waiting; up to 5 attempts, waits up to 90 s.
   - chat (inside a request): a person is waiting; a few seconds, then give up -> 503.
+
+Gate 2 (our copy of Gemini's quota): before EVERY attempt, the request is counted against
+its model's limiter, because Gemini counts every attempt too (retries, fallbacks, and each
+text of an embedding call). If the count is full, nothing is sent:
+  - ingestion waits as long as it takes (pacing, not a failed attempt);
+  - chat waits only if that fits the budget, else tries the other model, else -> 503.
+Gemini's own 429 stays handled below: our numbers are a guess at its quota, not a copy.
 """
 
 import importlib.util
@@ -23,6 +30,7 @@ from collections.abc import Callable
 from google import genai
 from google.genai import errors, types
 
+from app.core.ratelimit import SlidingWindowLimiter
 from app.llm.base import EMBEDDING_DIM, LLMProvider, LLMRejected, LLMUnavailable, Turn
 
 log = logging.getLogger(__name__)
@@ -63,7 +71,26 @@ def _retry_delay(err: errors.APIError) -> float | None:
     return None
 
 
-def _with_retries[T](call: Callable[[str, float | None], T], models: list[str], budget_s: float | None) -> T:
+def _pace(quota: SlidingWindowLimiter, model: str, cost: int, deadline: float | None) -> float:
+    """Gate 2: wait until `model`'s count has room for `cost`, then count it. Returns 0.0.
+    A person waiting (deadline) and the wait won't fit: counts nothing, returns the wait."""
+    while (wait := quota.acquire(model, cost)) > 0:
+        if deadline is not None and time.monotonic() + wait + 1 > deadline:
+            return wait
+        log.info("%s: our quota count is full; waiting %.1fs before sending", model, wait)
+        # Sleep OUTSIDE the limiter's lock (acquire has returned), so others aren't blocked.
+        # Jitter: several waiters shouldn't all wake and retry in the same instant.
+        time.sleep(wait + random.uniform(0, 0.5))
+    return 0.0
+
+
+def _with_retries[T](
+    call: Callable[[str, float | None], T],
+    models: list[str],
+    budget_s: float | None,
+    quota: SlidingWindowLimiter,
+    cost: int = 1,
+) -> T:
     """Run call(model, timeout_s) until it succeeds, retrying what may pass (429, 5xx,
     network errors, timeouts).
 
@@ -71,11 +98,21 @@ def _with_retries[T](call: Callable[[str, float | None], T], models: list[str], 
             without waiting: its quota and its load are separate from the first one's.
     budget_s: None = background mode (MAX_ATTEMPTS, long waits). A number = a person is
             waiting: no attempt starts, and no wait is slept, past this many seconds.
+    quota, cost: Gate 2. Each attempt spends `cost` from its model's count first.
     """
     deadline = None if budget_s is None else time.monotonic() + budget_s
     retry_after: float | None = None
     for attempt in range(MAX_ATTEMPTS):
         model = models[attempt % len(models)]
+        if over := _pace(quota, model, cost, deadline):
+            # Our count says this model is out of quota for longer than the person can
+            # wait. Like a 429, but nothing was sent. Another untried model? Use it now.
+            retry_after = over
+            if attempt + 1 < len(models):
+                log.warning("%s: our quota count is full (%.1fs); trying the next model", model, over)
+                continue
+            log.warning("%s: our quota count is full for %.1fs; giving up", model, over)
+            break
         timeout = None
         if deadline is not None:
             timeout = min(ATTEMPT_TIMEOUT_S, deadline - time.monotonic())
@@ -115,19 +152,40 @@ def _http_options(timeout_s: float | None) -> types.HttpOptions | None:
     return types.HttpOptions(timeout=max(1, int(timeout_s * 1000)), api_version=_API_VERSION)
 
 
+API_MAX_BATCH = 100  # 101 texts in one embed call -> 400 INVALID_ARGUMENT
+
+
 class GeminiProvider(LLMProvider):
-    max_batch_size = 100  # 101 texts in one call -> 400 INVALID_ARGUMENT
     # gemini-embedding-001 @768, measured (layer5 verify/check_cutoff.py): questions the
     # handbook answers had a best distance of 0.28-0.42; unrelated ones 0.31-0.50. They
     # OVERLAP, so this only drops obvious junk; the prompt's NO_ANSWER rule does the rest.
     max_distance = 0.48
 
-    def __init__(self, api_key: str, embedding_model: str, chat_models: list[str]) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        embedding_model: str,
+        chat_models: list[str],
+        chat_rpm: int,
+        embed_texts_per_minute: int,
+    ) -> None:
         # One client for the whole process: it keeps an HTTP connection pool.
         # timeout is in milliseconds: a hung connection fails instead of blocking forever.
         self._client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60_000))
         self._embedding_model = embedding_model
         self._chat_models = chat_models
+        # Gate 2: one limiter per kind of quota, keyed by model name (Gemini's quota is per
+        # model). Made once, here: get_provider() is cached, so one per process.
+        # Chat questions (embed_query) and ingestion (embed_documents) share _embed_quota,
+        # exactly as they share the embedding model's quota at Gemini.
+        self._chat_quota = SlidingWindowLimiter(chat_rpm, 60)
+        self._embed_quota = SlidingWindowLimiter(embed_texts_per_minute, 60)
+        # Ingestion batches to this size (an instance attribute: it depends on settings).
+        # Not the whole per-minute limit: the sliding window counter assumes last window's
+        # texts were spread evenly, so one batch of the FULL limit is still "half there" in
+        # the next window. Simulated over an hour at 90/min: batches of 90 -> 46 texts/min,
+        # of 20 -> 81 texts/min. A quarter of the limit keeps ingestion near the quota.
+        self.max_batch_size = max(1, min(API_MAX_BATCH, embed_texts_per_minute // 4))
 
     # ---------- embeddings ----------
 
@@ -142,7 +200,8 @@ class GeminiProvider(LLMProvider):
             result = self._client.models.embed_content(model=model, contents=texts, config=config)
             return [e.values for e in result.embeddings]
 
-        return _with_retries(call, [self._embedding_model], budget_s)
+        # cost = number of texts: Gemini counts embeddings per text, not per call.
+        return _with_retries(call, [self._embedding_model], budget_s, self._embed_quota, cost=len(texts))
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return self._embed(texts, "RETRIEVAL_DOCUMENT", budget_s=None)  # background: be patient
@@ -175,4 +234,4 @@ class GeminiProvider(LLMProvider):
                 log.warning("%s hit max_output_tokens; answer is cut off", model)
             return text
 
-        return _with_retries(call, self._chat_models, COMPLETE_BUDGET_S)
+        return _with_retries(call, self._chat_models, COMPLETE_BUDGET_S, self._chat_quota)

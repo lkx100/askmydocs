@@ -53,6 +53,18 @@ class Settings(BaseSettings):
     chat_model: str = "gemini-3.5-flash-lite"
     chat_fallback_model: str | None = "gemini-2.5-flash-lite"
 
+    # ---- Rate limits ----
+    # Gate 1, per user (fairness): checked in the chat route before any work -> 429.
+    # The daily cap counts saved questions since 00:00 UTC, so it survives restarts.
+    questions_per_minute: int = Field(default=10, ge=1)
+    questions_per_day: int = Field(default=200, ge=1)
+    # Gate 2, per model (our copy of Gemini's quota, about 90% of it, so we stop first).
+    # Gemini counts per PROJECT and per MODEL; the numbers are on the AI Studio rate-limit
+    # page (signed in). Embeddings count per TEXT, not per call: we measured ~100/min on
+    # the free tier (Layer 4). Chat: requests per minute, applied to each chat model.
+    gemini_chat_rpm: int = Field(default=10, ge=1)
+    gemini_embed_texts_per_minute: int = Field(default=90, ge=1)
+
     @model_validator(mode="after")
     def gemini_needs_a_key(self) -> "Settings":
         # Fail fast at startup, not on the first upload minutes later.
